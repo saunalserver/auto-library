@@ -87,7 +87,9 @@ def lookup(artist: str, title: str, album: str, duration: float) -> tuple[str, O
             return "success", "plain", data["plainLyrics"]
         if data.get("instrumental"):
             return "not_found", None, None
-    elif code not in (404,):
+    # 400 = /get rejects durations over 3600 s (long mixes, yeule's 4h closer);
+    # /search has no duration limit, so fall through to it like a 404.
+    elif code not in (400, 404):
         return f"error:http{code}", None, None
 
     # Fallback: search and accept a close match with a similar duration
