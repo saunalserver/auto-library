@@ -270,7 +270,7 @@ def find_best_album_match(artist_name, album_name, min_tracks=2):
         return best_match["id"], best_match["title"], best_match["artist"], best_match["track_count"]
 
     # Strategy 4: Fallback - search for the track and get its parent album
-    # This handles singles where Last.fm reports the single name as the "album"
+    # This handles singles where the scrobble source reports the single name as the "album"
     print(f"Trying track search to find parent album: {artist_name} {album_name}")
     _, _, tracks = search_tidal(f"{artist_name} {album_name}")
 
@@ -337,7 +337,7 @@ def find_best_album_match(artist_name, album_name, min_tracks=2):
 def owned_on_disk(artist, title, track_count):
     """Files already on disk for the album Tidal resolved to, or 0 if it is missing/partial.
 
-    Callers check ownership under the *requested* name (Last.fm's), which
+    Callers check ownership under the *requested* name (the scrobble source's), which
     misses the same album under another spelling: 'Symphonie Fantastique',
     'Symphonie Fantastique op.14' and 'Berlioz: Symphonie fantastique' all
     resolved to one Tidal album and it was downloaded three times. The folder

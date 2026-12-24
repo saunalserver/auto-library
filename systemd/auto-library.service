@@ -1,5 +1,5 @@
 [Unit]
-Description=Auto Library monitor (Last.fm scrobbles -> Tidal downloads)
+Description=Auto Library monitor (Koito listens -> Tidal downloads)
 
 [Service]
 Type=oneshot

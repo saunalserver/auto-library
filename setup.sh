@@ -33,9 +33,9 @@ if [ -f .env ]; then
     read -r -p ".env already exists. Overwrite it? (y/N): " write_env
 fi
 if [[ "$write_env" =~ ^[Yy]$ ]]; then
-    echo -e "\nLast.fm (https://www.last.fm/api/accounts/create):"
-    ask lastfm_key "API key"
-    ask lastfm_user "Username whose scrobbles to watch"
+    echo -e "\nKoito (the scrobble server whose listening history is read; Navidrome scrobbles to it):"
+    ask koito_url "URL" "http://127.0.0.1:4110"
+    ask koito_key_file "File holding a Koito API key (mode 600)" "$HOME/.config/koito/auto-library.key"
     echo -e "\nNavidrome:"
     ask sub_url "URL" "http://localhost:4534"
     ask sub_user "User"
@@ -50,8 +50,8 @@ if [[ "$write_env" =~ ^[Yy]$ ]]; then
 
     umask 077
     cat > .env <<EOF
-LASTFM_API_KEY=$lastfm_key
-LASTFM_USERNAME=$lastfm_user
+KOITO_URL=$koito_url
+KOITO_API_KEY_FILE=$koito_key_file
 SUBSONIC_URL=$sub_url
 SUBSONIC_USER=$sub_user
 SUBSONIC_PASS=$sub_pass

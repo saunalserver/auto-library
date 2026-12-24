@@ -2,8 +2,8 @@
 
 Everything that more than one automation needs lives here so behaviour is
 consistent: config from .env, rotating log files, ntfy, the Subsonic API
-(token auth, never the plaintext password in a URL), Navidrome's SQLite DB,
-the tiddl token, and the "is the music drive actually there?" guard.
+(token auth, never the plaintext password in a URL), the Koito listening history,
+Navidrome's SQLite DB, the tiddl token, and the "is the music drive actually there?" guard.
 
 Import from project root or automations/ — both add PROJECT_ROOT to sys.path.
 """
@@ -20,8 +20,10 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -35,7 +37,7 @@ except ImportError:  # dotenv is optional; .env may already be in the environmen
 
 # Allow ~ in path settings: subprocess and Path() do not expand it.
 for _key in ("MUSIC_ROOT", "LIBRARY_MOUNT", "MONITOR_DB", "LOG_DIR",
-             "TIDDL_BINARY", "TIDDL_PYTHON", "TIDDL_CONFIG"):
+             "TIDDL_BINARY", "TIDDL_PYTHON", "TIDDL_CONFIG", "KOITO_API_KEY_FILE"):
     if os.environ.get(_key, "").startswith("~"):
         os.environ[_key] = os.path.expanduser(os.environ[_key])
 
@@ -72,9 +74,11 @@ TIDDL_PYTHON = os.getenv("TIDDL_PYTHON", str(Path.home() / ".local/share/pipx/ve
 TIDDL_CONFIG = Path(os.getenv("TIDDL_CONFIG", str(Path.home() / "tiddl.json")))
 # Downloads go through tiddl_v2.py (tiddl + FLAC from Tidal's v2 manifests instead of AAC).
 TIDDL_DOWNLOAD = [TIDDL_PYTHON, str(Path(__file__).resolve().with_name("tiddl_v2.py"))]
-LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "")
-LASTFM_USERNAME = os.getenv("LASTFM_USERNAME", os.getenv("LASTFM_USER", ""))
-LASTFM_API_URL = "http://ws.audioscrobbler.com/2.0/"
+# Listening history comes from Koito (self-hosted, http://127.0.0.1:4110). Navidrome scrobbles to it and,
+# in parallel, to Last.fm — which is a write-only mirror since its read API went Pro-only on 2026-12-01.
+KOITO_URL = os.getenv("KOITO_URL", "http://127.0.0.1:4110").rstrip("/")
+# The API key is never in .env: it is read from this file (mode 600) at call time.
+KOITO_API_KEY_FILE = os.getenv("KOITO_API_KEY_FILE", "")
 
 AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".opus", ".ogg"}
 
@@ -306,42 +310,176 @@ class Subsonic:
         return False
 
 
-# --- Last.fm ---------------------------------------------------------------------------
-def lastfm_call(params: dict, timeout: int = 25) -> Optional[dict]:
-    """GET against the Last.fm API. Returns parsed JSON or None on any failure."""
-    merged = {"api_key": LASTFM_API_KEY, "format": "json"}
-    merged.update(params)
-    url = f"{LASTFM_API_URL}?{urllib.parse.urlencode(merged)}"
-    req = urllib.request.Request(url, headers={"User-Agent": "auto-library/2.0"})
+# --- Koito: listening history and period top lists (both /apis/web/v1) -------------------
+KOITO_PAGE = 500   # Koito's maximum items_per_page (anything larger falls back to its default, 100)
+
+
+def _get_json(url: str, headers: Optional[dict] = None, timeout: int = 15):
+    """GET and parse JSON. Raises on any HTTP, network or parse problem; the helpers below decide what
+    a failure means for their callers."""
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _koito_headers() -> dict:
+    """`Authorization: Token <key>` — the key lives in KOITO_API_KEY_FILE (mode 600), read at call time."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        if isinstance(data, dict) and "error" in data:
-            return None
-        return data
-    except Exception:  # noqa: BLE001
+        key = Path(KOITO_API_KEY_FILE).expanduser().read_text().strip()
+    except OSError as exc:
+        raise RuntimeError(f"Koito API key file unreadable: {KOITO_API_KEY_FILE} ({exc})") from exc
+    return {"Authorization": f"Token {key}"}
+
+
+def koito_listens(since_unix: int, logger: Optional[logging.Logger] = None) -> Optional[list[dict]]:
+    """Every listen at or after `since_unix` (all pages, newest first) as
+    [{artist, track, album, timestamp}], i.e. what Last.fm's user.getrecenttracks used to give.
+
+    None when Koito could not be read — the monitor keeps its cursor then — and [] when nothing
+    was played. /listens carries no album, so each track not yet seen this call costs two
+    lookups (/track/{id} -> album_id, /album/{id} -> title).
+    """
+    base, albums, seen, out, page = f"{KOITO_URL}/apis/web/v1", {}, {}, [], 1
+
+    def album_of(track_id: int, headers: dict) -> str:
+        try:
+            album_id = _get_json(f"{base}/track/{track_id}", headers).get("album_id") or 0
+            if album_id and album_id not in albums:
+                albums[album_id] = _get_json(f"{base}/album/{album_id}", headers).get("title") or ""
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:   # a listen whose track (or its album) has since been deleted: no album
+                raise
+            album_id = 0
+        return albums.get(album_id, "")
+
+    try:
+        headers = _koito_headers()
+        while True:
+            data = _get_json(f"{base}/listens?from={int(since_unix)}&limit={KOITO_PAGE}&page={page}", headers)
+            for item in data.get("items") or []:
+                track = item.get("track") or {}
+                tid = track["id"]
+                if tid not in seen:
+                    seen[tid] = album_of(tid, headers)
+                artists = track.get("artists") or []
+                out.append({"artist": artists[0].get("name", "") if artists else "",
+                            "track": track.get("title", ""), "album": seen[tid],
+                            "timestamp": int(datetime.fromisoformat(item["time"].replace("Z", "+00:00")).timestamp())})
+            if not data.get("has_next_page"):
+                break
+            page += 1
+        return out
+    except Exception as exc:  # noqa: BLE001 — never let a failure look like "nothing was played"
+        if logger:
+            logger.error("Koito listens since %s unavailable: %s", since_unix, exc)
         return None
 
 
-def _as_list(items) -> list:
-    if items is None:
+def koito_top(kind: str, period: str = "week", limit: int = 10,
+              logger: Optional[logging.Logger] = None) -> Optional[list[dict]]:
+    """Koito's top `kind` (artists | albums | tracks) over a rolling `period` (day | week | month | year |
+    all_time): Koito's item dicts (artists carry `name`, albums and tracks `title`), best first.
+    None when Koito could not be read; [] when there is nothing for the period."""
+    try:
+        headers, out, page = _koito_headers(), [], 1
+        while len(out) < limit:
+            data = _get_json(f"{KOITO_URL}/apis/web/v1/top/{kind}?period={period}"
+                             f"&limit={min(limit, KOITO_PAGE)}&page={page}", headers)
+            out += [(i.get("item") or {}) for i in data.get("items") or []]
+            if not data.get("has_next_page"):
+                break
+            page += 1
+        return out[:limit]
+    except Exception as exc:  # noqa: BLE001
+        if logger:
+            logger.error("Koito top %s (%s) unavailable: %s", kind, period, exc)
+        return None
+
+
+# --- similar artists and top albums: Navidrome (Deezer behind it), ListenBrainz Labs, Deezer -------
+# These replaced Last.fm's artist.getsimilar / artist.gettopalbums (read API Pro-only since 2026-12-01).
+HTTP_UA = "auto-library/2.0 (https://github.com/saunalserver/auto-library)"   # MusicBrainz wants a contact
+DEEZER_API = "https://api.deezer.com"
+LBZ_SIMILAR_URL = "https://labs.api.listenbrainz.org/similar-artists/json"
+LBZ_SIMILAR_ALGO = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+_mb_last_request = 0.0
+
+
+def _best_name_hit(hits: list[dict], name: str) -> Optional[dict]:
+    """The search hit named exactly like `name` (case-insensitive), else the first one: the ranking's guess."""
+    lower = name.casefold()
+    return next((h for h in hits if (h.get("name") or "").casefold() == lower), hits[0] if hits else None)
+
+
+def _musicbrainz_artist_mbid(artist: str) -> str:
+    """'' when MusicBrainz has no such artist. It allows one request per second per client, and when it is
+    busy it answers 503 "try again later" — hence the single retry a second later."""
+    global _mb_last_request
+    url = f"https://musicbrainz.org/ws/2/artist?query={urllib.parse.quote(artist)}&fmt=json&limit=5"
+    for attempt in range(2):
+        wait = 1.0 - (time.time() - _mb_last_request)
+        if wait > 0:
+            time.sleep(wait)
+        _mb_last_request = time.time()
+        try:
+            hits = _get_json(url, {"User-Agent": HTTP_UA}).get("artists") or []
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503 or attempt:
+                raise
+    return (_best_name_hit(hits, artist) or {}).get("id") or ""
+
+
+def _navidrome_similar_artists(artist: str, limit: int) -> tuple[list[str], str]:
+    """(similar artist names from getArtistInfo2, the artist's MusicBrainz id as Navidrome knows it)."""
+    sub = Subsonic()
+    found = sub.call("search3", {"query": artist, "artistCount": 5, "albumCount": 0, "songCount": 0}) \
+        .get("searchResult3", {}).get("artist") or []
+    match = _best_name_hit(found, artist)
+    if not match:
+        return [], ""
+    info = sub.call("getArtistInfo2", {"id": match["id"], "count": limit, "includeNotPresent": True}) \
+        .get("artistInfo2", {})
+    names = [a["name"] for a in info.get("similarArtist") or [] if a.get("name")]
+    return names, match.get("musicBrainzId") or info.get("musicBrainzId") or ""
+
+
+def similar_artists(artist: str, limit: int = 8, logger: Optional[logging.Logger] = None) -> list[str]:
+    """Artists like `artist`, by name: Navidrome's getArtistInfo2 (its metadata agents, Deezer by default);
+    when that has nothing — typically the artist is not in the library — ListenBrainz Labs via the
+    MusicBrainz id. [] when neither knows."""
+    try:
+        names, mbid = _navidrome_similar_artists(artist, limit)
+    except Exception as exc:  # noqa: BLE001
+        names, mbid = [], ""
+        if logger:
+            logger.warning("Navidrome similar artists for %r failed: %s", artist, exc)
+    if names:
+        return names[:limit]
+    try:
+        hits = _get_json(f"{LBZ_SIMILAR_URL}?artist_mbids={mbid or _musicbrainz_artist_mbid(artist)}"
+                         f"&algorithm={LBZ_SIMILAR_ALGO}", {"User-Agent": HTTP_UA})
+    except Exception as exc:  # noqa: BLE001
+        if logger:
+            logger.warning("ListenBrainz similar artists for %r failed: %s", artist, exc)
         return []
-    return [items] if isinstance(items, dict) else list(items)
+    return [a["name"] for a in hits if a.get("name")][:limit]
 
 
-def lastfm_top_artists(limit: int = 10, period: str = "7day", user: Optional[str] = None) -> list[str]:
-    data = lastfm_call({"method": "user.gettopartists", "user": user or LASTFM_USERNAME,
-                        "limit": str(limit), "period": period})
-    if not data:
+def artist_albums(artist: str, limit: int = 30, logger: Optional[logging.Logger] = None) -> list[str]:
+    """The artist's albums and EPs in Deezer's order (keyless). [] if Deezer has no such artist."""
+    try:
+        headers = {"User-Agent": HTTP_UA}
+        hits = _get_json(f"{DEEZER_API}/search/artist?q={urllib.parse.quote(artist)}", headers).get("data") or []
+        match = _best_name_hit(hits, artist)
+        if not match:
+            return []
+        albums = _get_json(f"{DEEZER_API}/artist/{match['id']}/albums?limit={limit}", headers).get("data") or []
+    except Exception as exc:  # noqa: BLE001
+        if logger:
+            logger.warning("Deezer albums for %r failed: %s", artist, exc)
         return []
-    return [a.get("name") for a in _as_list(data.get("topartists", {}).get("artist")) if a.get("name")]
-
-
-def lastfm_similar_artists(artist: str, limit: int = 5) -> list[str]:
-    data = lastfm_call({"method": "artist.getsimilar", "artist": artist, "limit": str(limit), "autocorrect": "1"})
-    if not data:
-        return []
-    return [a.get("name") for a in _as_list(data.get("similarartists", {}).get("artist")) if a.get("name")]
+    return [a["title"] for a in albums if a.get("title") and a.get("type") in ("album", "ep")]
 
 
 # --- tiddl / Tidal auth ------------------------------------------------------------------
@@ -414,7 +552,7 @@ def _norm(text: str) -> str:
 
 def find_album_dirs(artist: str, album: str, root: Path = MUSIC_ROOT) -> list[Path]:
     """All /<artist>/<album>/ folders matching case-insensitively (tiddl sanitises names,
-    and Tidal's casing differs from Last.fm's, so an exact path lookup often misses)."""
+    and Tidal's casing differs from the scrobble source's, so an exact path lookup often misses)."""
     artist_n, album_n = _norm(artist), _norm(album)
     if not artist_n or not album_n:
         return []

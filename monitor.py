@@ -8,7 +8,6 @@ TIDAL Auto-Monitor - Improved version with reliability fixes:
 import sys, sqlite3, subprocess, time, json, re, os, logging
 from pathlib import Path
 from datetime import datetime
-import urllib.request, urllib.parse
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,9 +35,6 @@ LOG_FILE = LOG_DIR / 'monitor.log'
 MUSIC_ROOT = Path(os.getenv('MUSIC_ROOT', '/mnt/photos/flac_music'))
 TIDDL_BINARY = os.getenv('TIDDL_BINARY', str(Path.home() / '.local' / 'bin' / 'tiddl'))
 SMART_DOWNLOAD = str(PROJECT_ROOT / 'smart_download.py')
-LASTFM_API_KEY = os.getenv('LASTFM_API_KEY')
-LASTFM_USERNAME = os.getenv('LASTFM_USERNAME')
-LASTFM_API_URL = 'http://ws.audioscrobbler.com/2.0/'
 PLAY_THRESHOLD = 3
 NAVIDROME_CONTAINER = "navidrome"
 NAVIDROME_DB = "/data/navidrome.db"
@@ -366,6 +362,18 @@ def set_last_check_time(timestamp):
     conn.commit()
     conn.close()
 
+def _get_state_int(key):
+    conn = db_connect()
+    row = conn.execute("SELECT value FROM daemon_state WHERE key=?", (key,)).fetchone()
+    conn.close()
+    return int(row[0]) if row else 0
+
+def _set_state(key, value):
+    conn = db_connect()
+    conn.execute("INSERT OR REPLACE INTO daemon_state (key, value) VALUES (?, ?)", (key, str(value)))
+    conn.commit()
+    conn.close()
+
 def get_last_auth_alert():
     """Get timestamp of last auth alert to avoid spamming."""
     conn = db_connect()
@@ -425,41 +433,11 @@ def clear_failed_download(artist, album):
     conn.commit()
     conn.close()
 
-def fetch_recent_scrobbles(since_timestamp, max_pages=5):
-    """All scrobbles since `since_timestamp`, following Last.fm's pagination (200/page)."""
-    tracks = []
-    try:
-        page = 1
-        while page <= max_pages:
-            params = {'method': 'user.getrecenttracks', 'user': LASTFM_USERNAME, 'api_key': LASTFM_API_KEY,
-                      'from': str(since_timestamp), 'format': 'json', 'limit': 200, 'page': page}
-            url = f'{LASTFM_API_URL}?{urllib.parse.urlencode(params)}'
-            with urllib.request.urlopen(url, timeout=30) as response:
-                data = json.loads(response.read().decode())
-            if 'recenttracks' not in data:
-                break
-            chunk = data['recenttracks'].get('track', [])
-            if isinstance(chunk, dict):
-                chunk = [chunk]
-            tracks.extend(chunk)
-            total_pages = int(data['recenttracks'].get('@attr', {}).get('totalPages', 1) or 1)
-            if page >= total_pages:
-                break
-            page += 1
-        scrobbles = []
-        for track in tracks:
-            if '@attr' in track and 'nowplaying' in track.get('@attr', {}):
-                continue
-            artist_data = track.get('artist', {})
-            artist = artist_data.get('#text', 'Unknown') if isinstance(artist_data, dict) else str(artist_data)
-            album_data = track.get('album', {})
-            album = album_data.get('#text', 'Unknown') if isinstance(album_data, dict) else str(album_data)
-            scrobbles.append({'artist': artist, 'track': track.get('name', 'Unknown'),
-                              'album': album, 'timestamp': int(track.get('date', {}).get('uts', 0))})
-        return scrobbles
-    except Exception as e:
-        log(f'Error fetching scrobbles: {e}', 'ERROR')
-        return []
+def fetch_recent_scrobbles(since_timestamp):
+    """Every listen since `since_timestamp` as [{artist, track, album, timestamp}], from Koito (Navidrome
+    scrobbles every play there). None = Koito could not be read, so the caller must not advance its
+    cursor; [] = genuinely nothing new."""
+    return m.koito_listens(since_timestamp, _logger)
 
 def update_play_counts(scrobbles):
     conn = db_connect()
@@ -541,7 +519,7 @@ class LibraryChecker:
         """Album name if this track is already in the library, else None.
 
         A hit needs the same title plus either a shared artist (collaborations
-        are filed under the lead artist: Last.fm's 'Brux - How Could U' is
+        are filed under the lead artist: the scrobble 'Brux - How Could U' is
         'Ninajirachi; BRUX' on disk) or the same album name (artist aliases:
         'dltzk - frailty' is Jane Remover's 'Frailty').
         """
@@ -612,7 +590,7 @@ def download_album(artist, album, checker, min_tracks=2, track=None):
             return False, "auth_failed"
 
         # Tidal's copy of this album is already on disk under Tidal's title
-        # (Last.fm spelled it differently). Remember it under the requested
+        # (the scrobble source spelled it differently). Remember it under the requested
         # name too so it is not looked up again.
         mo = re.search(r'^ALREADY OWNED: (.+)$', combined_output, re.MULTILINE)
         if result.returncode == 3 and mo:
@@ -632,7 +610,7 @@ def download_album(artist, album, checker, min_tracks=2, track=None):
             expected = parse_expected_track_count(combined_output)
             album_dirs = m.find_album_dirs(artist, album, root=MUSIC_ROOT)
             if not album_dirs:
-                # Singles/deluxe editions land under Tidal's album title, not Last.fm's.
+                # Singles/deluxe editions land under Tidal's album title, not the scrobbled one.
                 mt = re.search(r'Best match:\s*(.+?) - (.+) \(-?\d+ tracks?\)\s*$', combined_output, re.MULTILINE)
                 if mt:
                     album_dirs = m.find_album_dirs(mt.group(1), mt.group(2), root=MUSIC_ROOT)
@@ -975,8 +953,19 @@ def main():
     checker.load()
     last_check = get_last_check_time()
     log(f"Last check: {datetime.fromtimestamp(last_check).strftime('%Y-%m-%d %H:%M:%S')}")
-    log(f'Fetching scrobbles for {LASTFM_USERNAME}...')
+    log('Fetching listens from Koito (Navidrome scrobbles every play there)...')
     scrobbles = fetch_recent_scrobbles(last_check)
+    fetch_failed = scrobbles is None
+    if fetch_failed:
+        # Until 2026-12-24 a failed fetch returned [] and the cursor still moved on, so plays were silently never
+        # counted (Last.fm read API went Pro-only on 2026-12-01). Now: keep the cursor, alert once a day.
+        scrobbles = []
+        if time.time() - _get_state_int('last_fetch_alert') > 86400:
+            notify('Music monitor: can\'t read listening history',
+                   'Fetching scrobbles failed, so plays are not being counted (nothing is lost: the monitor will '
+                   'catch up once reading works again). See ~/projects/auto-library/logs/monitor.log.',
+                   'warning', 'high')
+            _set_state('last_fetch_alert', int(time.time()))
     log(f'Found {len(scrobbles)} scrobbles since last check')
     current_time = int(time.time())
     
@@ -1007,7 +996,11 @@ def main():
             except Exception as e:
                 log(f"Playlist repair failed: {e}", "WARNING")
 
-    set_last_check_time(current_time)
+    if fetch_failed:
+        log('Scrobble fetch failed: last_check_time NOT advanced, so these plays are counted on the next good run',
+            'WARNING')
+    else:
+        set_last_check_time(current_time)
     log('='*60)
     log('Complete')
     log('='*60)

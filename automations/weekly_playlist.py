@@ -4,9 +4,9 @@
 Replaces auto-recommendations.sh (deleted in June, timer kept failing).
 
 How it picks songs:
-  1. Your Last.fm top artists of the last 7 days (falls back to Navidrome's
-     all-time most-played artists if Last.fm is unreachable).
-  2. Last.fm "similar artists" for each of those.
+  1. Your top artists of the last 7 days from Koito, where Navidrome scrobbles every
+     play (falls back to Navidrome's all-time most-played artists if Koito has nothing).
+  2. Artists similar to each of those (Navidrome's metadata, ListenBrainz as fallback).
   3. Songs by those similar artists that are already in the library,
      preferring tracks you have never played, spread across artists.
   4. Replaces the previous "Weekly Discoveries" playlist and pings ntfy.
@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import random
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -59,10 +58,10 @@ def main() -> int:
     logger = m.setup_logger("recommendations", "recommendations.log")
     logger.info("=== Weekly Discoveries playlist started ===")
 
-    top = m.lastfm_top_artists(limit=args.top, period="7day") if m.LASTFM_API_KEY else []
-    source = "last.fm 7-day"
+    top = [a["name"] for a in m.koito_top("artists", "week", args.top, logger) or [] if a.get("name")]
+    source = "koito 7-day"
     if not top:
-        logger.warning("Last.fm top artists unavailable; falling back to Navidrome play counts")
+        logger.warning("Koito has no top artists for the week; falling back to Navidrome play counts")
         top = navidrome_top_artists(args.top)
         source = "navidrome all-time"
     if not top:
@@ -74,14 +73,13 @@ def main() -> int:
     similar: list[tuple[str, str]] = []  # (similar_artist, via)
     seen = set()
     for artist in top:
-        for s in m.lastfm_similar_artists(artist, limit=8):
+        for s in m.similar_artists(artist, limit=8, logger=logger):
             key = m._norm(s)
             if key in seen or key in top_norm:
                 continue
             seen.add(key)
             similar.append((s, artist))
-        time.sleep(0.3)
-    logger.info("Similar artists from Last.fm: %d", len(similar))
+    logger.info("Similar artists: %d", len(similar))
 
     # Collect candidate songs, preferring unplayed tracks, per similar artist.
     rng = random.Random()

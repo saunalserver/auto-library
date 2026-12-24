@@ -32,7 +32,7 @@ import musiclib as m  # noqa: E402
 MAX_SUGGESTIONS = 10
 FROM_TOP = 5                 # of which albums by artists you already play
 SIMILAR_PER_ARTIST = 2       # so one favourite does not fill the whole list
-TRIES_PER_ARTIST = 4         # Last.fm albums to try per artist before moving on
+TRIES_PER_ARTIST = 4         # of an artist's albums to try before moving on
 MIN_TRACKS = 5
 MAX_API_ERRORS = 3           # Tidal failures in a row before giving up: auth or Tidal itself is down
 DECLINED_KEY = "discovery_declined"
@@ -41,13 +41,6 @@ SKIP_TITLE_RE = re.compile(r"\b(remix(es)?|live|karaoke|instrumentals?|acapellas
 
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
-
-
-def top_albums(artist: str, limit: int) -> list[str]:
-    data = m.lastfm_call({"method": "artist.gettopalbums", "artist": artist,
-                          "limit": str(limit), "autocorrect": "1"})
-    items = m._as_list((data or {}).get("topalbums", {}).get("album"))
-    return [a["name"] for a in items if a.get("name") and a["name"] != "(null)"]
 
 
 class Library:
@@ -91,10 +84,10 @@ api_errors_in_a_row = 0
 
 def pick_for_artist(artist: str, reason: str, lib: Library, declined: set[str], seen: set[str],
                     logger, n: int) -> Optional[dp.Suggestion]:
-    """The first of the artist's popular albums that is on Tidal, a real album, and not owned."""
+    """The first of the artist's albums that is on Tidal, a real album, and not owned."""
     global api_errors_in_a_row
     tries = 0
-    for album in top_albums(artist, limit=10):
+    for album in m.artist_albums(artist, logger=logger):
         if tries >= TRIES_PER_ARTIST:
             break
         if lib.has_album(artist, album) or SKIP_TITLE_RE.search(album):
@@ -126,7 +119,10 @@ def pick_for_artist(artist: str, reason: str, lib: Library, declined: set[str], 
 
 def build(logger, declined: set[str]) -> list[dp.Suggestion]:
     lib = Library(logger)
-    top = m.lastfm_top_artists(limit=10, period="7day")
+    top = m.koito_top("artists", "week", 10, logger)
+    if top is None:   # a failure is not "nothing played": say so instead of posting an empty list
+        raise RuntimeError("Koito's top artists for the week are unavailable (see the log)")
+    top = [a["name"] for a in top if a.get("name")]
     logger.info("Top artists this week: %s", ", ".join(top) or "(none)")
     seen: set[str] = set()
     from_top, from_similar = [], []
@@ -141,7 +137,7 @@ def build(logger, declined: set[str]) -> list[dp.Suggestion]:
     tried: set[str] = set()
     for artist in top:
         per_source = 0
-        for similar in m.lastfm_similar_artists(artist, limit=6):
+        for similar in m.similar_artists(artist, limit=6, logger=logger):
             if len(from_similar) >= MAX_SUGGESTIONS - len(from_top) or per_source >= SIMILAR_PER_ARTIST:
                 break
             if norm(similar) in tried or lib.has_artist(similar):
@@ -171,8 +167,8 @@ def main() -> int:
     args = ap.parse_args()
     logger = m.setup_logger("discovery", "discovery.log")
     logger.info("========== Discovery suggestions ==========")
-    if not m.LASTFM_API_KEY:
-        logger.error("No LASTFM_API_KEY")
+    if not m.KOITO_API_KEY_FILE:
+        logger.error("No KOITO_API_KEY_FILE")
         return 1
     # The owned-on-disk check needs the drive; without it everything looks missing.
     if not m.ensure_library(logger, "discovery suggestions"):

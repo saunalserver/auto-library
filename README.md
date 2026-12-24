@@ -4,7 +4,8 @@
 and maintain a personal FLAC library (~880 albums, ~8,600 tracks) from what is
 actually listened to — no manual downloading, no manual upkeep.
 
-The system watches Last.fm scrobbles and downloads the albums that earn it
+The system watches what you play (every play is scrobbled to [Koito](https://github.com/gabehf/Koito),
+a self-hosted scrobble server) and downloads the albums that earn it
 (3 plays), suggests a weekly list of new albums you pick from by replying on
 ntfy, builds two
 playlists on its own (one from Pitchfork's RSS), backfills lyrics nightly, and
@@ -14,8 +15,10 @@ things that actually go wrong (unplugged drives, dead API tokens, upstream
 bugs).
 
 **Who it's for:** you already run [Navidrome](https://www.navidrome.org) and
-scrobble to Last.fm — this is the missing piece that fills the library from
-what you actually listen to.
+scrobble to [Koito](https://github.com/gabehf/Koito) — this is the missing piece that
+fills the library from what you actually listen to. (Last.fm is optional and
+write-only: Navidrome can keep scrobbling there, but nothing here reads from it —
+its API became Pro-only in December 2026.)
 
 A real run from the homelab — environment checks, a retry of yesterday's
 failures, then the weekly album-watch sweep (13 albums, each verified on disk
@@ -24,14 +27,14 @@ before being recorded):
 ![Terminal log of an auto-library run: albums downloaded and verified](docs/img/run.png)
 
 ```
-Last.fm scrobbles ─► monitor.py ─► smart_download.py ─► tiddl ─► FLAC library ─► Navidrome
-Last.fm top/similar ► discovery_recommendations.py ─► ntfy list ─► your reply ─► music_replies.py ─┘
+Koito listens ──────► monitor.py ─► smart_download.py ─► tiddl ─► FLAC library ─► Navidrome
+Koito top artists ──► discovery_recommendations.py ─► ntfy list ─► your reply ─► music_replies.py ─┘
+Navidrome similar ──► discovery (new artists) · weekly_playlist.py (library only) ── playlist ◄──┤
 Pitchfork RSS ──────► pitchfork_selects.py ─────────┘           playlists ◄───┤
-Last.fm similar ────► weekly_playlist.py (library only) ─────── playlist ◄────┤
 LRCLIB ─────────────► fetch_lyrics.py (.lrc sidecars) ────────────────────────┤
 fpcalc ─────────────► dedup_tool.py scan (findings only, never deletes)       │
                     shared core: musiclib.py — config, logs, ntfy, Subsonic,
-                    drive guard, Tidal token refresh
+                    Koito, similar artists, drive guard, Tidal token refresh
                     state: database/monitor.db (SQLite, WAL)   alerts: ntfy
 ```
 
@@ -42,7 +45,7 @@ Everything runs as **user-level systemd timers** (no sudo). Unit files are in
 
 | Timer | When | Script | Does |
 |---|---|---|---|
-| `auto-library` | every 6 h (00:10 06:10 12:10 18:10) | `monitor.py` | Last.fm scrobbles → any track played 3× gets its album downloaded. Retries failures, watches singles for full albums, alerts on auth problems. |
+| `auto-library` | every 6 h (00:10 06:10 12:10 18:10) | `monitor.py` | Listens (Koito) → any track played 3× gets its album downloaded. Retries failures, watches singles for full albums, alerts on auth problems and when the listening history can't be read. |
 | `discovery` | Sun 06:00 | `automations/discovery_recommendations.py` | **Suggests, never downloads.** A numbered ntfy list of up to 10 albums (one per artist) from your 7-day top artists and artists similar to them — each checked on Tidal first: a real album (≥ 5 tracks, no remix/live releases), not already on disk, not skipped last week. |
 | `music-replies` (service) | always on | `automations/music_replies.py` | Reads your reply in the `music` topic — `1,3,5`, `2-4`, `all`, `none` — and downloads the picked albums (shared download lock, verified on disk, Navidrome rescanned). |
 | `recommendations` | Sun 07:00 | `automations/weekly_playlist.py` | Navidrome playlist **Weekly Discoveries**: 25 unplayed tracks by artists similar to what you played this week. |
@@ -67,10 +70,10 @@ readable instead of downloading into a dead mount).
 - **Upstream bugs are detected, not suffered.** `tiddl`'s `exceptions.py` needs
   a local `**kwargs` patch (upstream #351); `monitor.py` verifies it every run
   and alerts if a pipx upgrade removed it.
-- **Names don't match across services.** Tidal titles differ from Last.fm's
-  (singles, deluxe editions, casing), so folder lookups are case-insensitive
+- **Names don't match across services.** Tidal titles differ from the scrobbled
+  ones (singles, deluxe editions, casing), so folder lookups are case-insensitive
   and fall back to the matched Tidal title.
-- **One album, many spellings.** Last.fm's "Symphonie Fantastique",
+- **One album, many spellings.** "Symphonie Fantastique",
   "Symphonie Fantastique op.14" and "Berlioz: Symphonie fantastique" are one
   Tidal album. Ownership is checked again against the album Tidal resolves to,
   so it is downloaded once.
@@ -166,7 +169,10 @@ Linux with systemd. You need your own paid Tidal account.
 - [`tiddl`](https://github.com/oskvr37/tiddl) 2.8 via `pipx install tiddl`
   (it brings its own venv; `tiddl_v2.py` runs inside it)
 - A [Navidrome](https://www.navidrome.org) server in a Docker container with
-  your music folder mounted, and a player that scrobbles to Last.fm
+  your music folder mounted, and [Koito](https://github.com/gabehf/Koito)
+  (Docker, ~50 MB) as the scrobble server: in Navidrome set
+  `ListenBrainz.BaseURL` to Koito's `/apis/listenbrainz` and enable *Scrobble to
+  ListenBrainz* in your user's personal settings with a Koito API key.
 
 ### 2. Get the code and configure
 
@@ -181,8 +187,7 @@ tiddl auth login    # once, in a browser; the token is refreshed automatically
 
 | Variable | What it's for | Where to get it |
 |---|---|---|
-| `LASTFM_API_KEY` | Read your scrobbles, top artists, similar artists | Create a free API account at **https://www.last.fm/api/accounts/create** (instant, no review). Use the “API key” value. |
-| `LASTFM_USERNAME` | Whose scrobbles to watch | Your own Last.fm username — the account your player scrobbles to. |
+| `KOITO_URL` / `KOITO_API_KEY_FILE` | Read your listens, top artists (monitor, discovery, weekly playlist) | Your Koito server and a file (mode 600) holding one of its API keys — Koito UI → your user → API keys. Nothing reads Last.fm any more. |
 | `SUBSONIC_USER` / `SUBSONIC_PASS` | Playlist creation, library rescans, lyrics lookups via Navidrome's Subsonic API | The login of your **own Navidrome server** (Admin → Users). Any user with playlist permissions works. |
 | `MUSIC_ROOT` | The library folder downloads go into | Same folder Navidrome scans. |
 | `LIBRARY_MOUNT` | The drive the library is on. If it is not mounted, every automation skips its run instead of writing to the empty mountpoint. | `findmnt -T "$MUSIC_ROOT"`. **Empty** if the library is not on its own drive. |
@@ -203,7 +208,7 @@ undoes it; `monitor.py` checks every run and alerts on ntfy, then re-run the scr
 ### 4. Try it, then install the timers
 
 ```bash
-python3 -m pytest tests     # 93 tests, no network or music needed
+python3 -m pytest tests     # 110 tests, no network or music needed
 python3 monitor.py          # one run by hand
 ./systemd/install.sh        # user-level units + timers (no sudo)
 systemctl --user list-timers
