@@ -337,7 +337,9 @@ def repair_playlists(logger: logging.Logger = _log) -> int:
     artist_names, title_key = m.artist_names, m.title_key
     missing = m.navidrome_sql(
         "SELECT pt.playlist_id, mf.artist, mf.album_artist, mf.title FROM playlist_tracks pt "
-        "JOIN media_file mf ON mf.id = pt.media_file_id WHERE mf.missing = 1")
+        "JOIN media_file mf ON mf.id = pt.media_file_id JOIN playlist p ON p.id = pt.playlist_id "
+        # Smart playlists refill themselves, and editing one is refused (code 50), which ended the whole repair.
+        "WHERE mf.missing = 1 AND COALESCE(p.rules, '') IN ('', 'null')")
     if not missing:
         return 0
     present: dict[str, list[tuple[set, str]]] = {}

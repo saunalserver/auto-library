@@ -334,6 +334,20 @@ def find_best_album_match(artist_name, album_name, min_tracks=2):
 
     return None, None, None, 0
 
+def find_album_any_artist(artist, album, min_tracks=2):
+    """find_best_album_match, then once more with only the first artist of a comma-joined name.
+
+    The desktop TIDAL app scrobbles collaborations as '1tbsp, Ninajirachi', which matches no
+    album artist. The full name goes first so 'Tyler, The Creator' is never cut short.
+    """
+    match = find_best_album_match(artist, album, min_tracks)
+    first = artist.split(", ")[0].strip()
+    if match[0] or not first or first == artist:
+        return match
+    print(f"Nothing under '{artist}'; retrying with first artist: {first}")
+    return find_best_album_match(first, album, min_tracks)
+
+
 def owned_on_disk(artist, title, track_count):
     """Files already on disk for the album Tidal resolved to, or 0 if it is missing/partial.
 
@@ -365,7 +379,7 @@ def main():
     print("-" * 50)
 
     try:
-        album_id, found_title, found_artist, track_count = find_best_album_match(artist, album, min_tracks)
+        album_id, found_title, found_artist, track_count = find_album_any_artist(artist, album, min_tracks)
     except ApiError as exc:
         # Propagate auth/API errors cleanly so the parent monitor can detect
         # them via stderr grep instead of relying on traceback output.

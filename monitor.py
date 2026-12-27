@@ -36,6 +36,7 @@ MUSIC_ROOT = Path(os.getenv('MUSIC_ROOT', '/mnt/photos/flac_music'))
 TIDDL_BINARY = os.getenv('TIDDL_BINARY', str(Path.home() / '.local' / 'bin' / 'tiddl'))
 SMART_DOWNLOAD = str(PROJECT_ROOT / 'smart_download.py')
 PLAY_THRESHOLD = 3
+LISTEN_LOOKBACK = 14 * 86400   # re-read this far back: phones deliver plays they held offline late
 NAVIDROME_CONTAINER = "navidrome"
 NAVIDROME_DB = "/data/navidrome.db"
 MAX_RETRIES = 3
@@ -343,6 +344,13 @@ def init_database():
     if 'track' not in [row[1] for row in c.fetchall()]:
         c.execute("ALTER TABLE failed_downloads ADD COLUMN track TEXT")
         log('Migrated failed_downloads: added track column')
+    # Every listen already added to tracks.play_count, so overlapping reads never count one twice.
+    # No artist in the key: Koito's artist names get merged and split by hand.
+    c.execute('''CREATE TABLE IF NOT EXISTS counted_listens
+                 (listened_at INTEGER, title TEXT, PRIMARY KEY (listened_at, title)) WITHOUT ROWID''')
+    # Listens before this moment predate the table and were counted by the old time cursor.
+    c.execute("""INSERT OR IGNORE INTO daemon_state (key, value) VALUES ('counted_since',
+                 COALESCE((SELECT value FROM daemon_state WHERE key='last_check_time'), ?))""", (str(int(time.time())),))
     conn.commit()
     conn.close()
     log('Database initialized')
@@ -439,25 +447,51 @@ def fetch_recent_scrobbles(since_timestamp):
     cursor; [] = genuinely nothing new."""
     return m.koito_listens(since_timestamp, _logger)
 
+def listens_since(last_check):
+    """Where to start reading: LISTEN_LOOKBACK before the last check, never before counted_listens began."""
+    return max(last_check - LISTEN_LOOKBACK, _get_state_int('counted_since'))
+
 def update_play_counts(scrobbles):
+    """Add each listen not counted before; return the tracks that just reached PLAY_THRESHOLD.
+
+    Players name collaborations differently ('1tbsp' on the phone, '1tbsp, Ninajirachi' on the
+    desktop), so a listen joins an existing row with the same title and album and a shared artist.
+    """
     conn = db_connect()
     c = conn.cursor()
-    tracks_to_download = []
+    rows = {}
+    for row in c.execute('SELECT id, artist, track, album, play_count FROM tracks'):
+        rows.setdefault((m.title_key(row['track']), (row['album'] or '').lower()), []).append(dict(row))
+    tracks_to_download, new = [], 0
     for scrobble in scrobbles:
         artist, track, album = scrobble['artist'], scrobble['track'], scrobble['album']
         if not album or album == 'Unknown':
             continue
-        c.execute("""INSERT INTO tracks (artist, track, album, play_count, first_seen, last_played)
-                     VALUES (?, ?, ?, 1, datetime('now'), datetime('now'))
-                     ON CONFLICT(artist, track, album) DO UPDATE SET
-                         play_count = play_count + 1, last_played = datetime('now')""", (artist, track, album))
-        c.execute('SELECT play_count FROM tracks WHERE artist=? AND track=? AND album=?', (artist, track, album))
-        result = c.fetchone()
-        if result and result[0] == PLAY_THRESHOLD:
-            log(f'Track hit threshold: {artist} - {track} (Album: {album})')
-            tracks_to_download.append({'artist': artist, 'track': track, 'album': album})
+        # An all-punctuation title has an empty title_key; keep such titles apart.
+        title = m.title_key(track) or track
+        c.execute('INSERT OR IGNORE INTO counted_listens VALUES (?, ?)', (scrobble['timestamp'], title))
+        if not c.rowcount:
+            continue
+        new += 1
+        group = rows.setdefault((m.title_key(track), album.lower()), [])
+        same = [r for r in group if r['artist'] == artist and r['track'] == track
+                or m.title_key(track) and m.artist_names(r['artist']) & m.artist_names(artist)]
+        if same:
+            row = max(same, key=lambda r: r['play_count'])
+            row['play_count'] += 1
+            c.execute("UPDATE tracks SET play_count = ?, last_played = datetime('now') WHERE id = ?",
+                      (row['play_count'], row['id']))
+        else:
+            c.execute("""INSERT INTO tracks (artist, track, album, play_count, first_seen, last_played)
+                         VALUES (?, ?, ?, 1, datetime('now'), datetime('now'))""", (artist, track, album))
+            row = {'id': c.lastrowid, 'artist': artist, 'track': track, 'album': album, 'play_count': 1}
+            group.append(row)
+        if row['play_count'] == PLAY_THRESHOLD:
+            log(f"Track hit threshold: {row['artist']} - {row['track']} (Album: {row['album']})")
+            tracks_to_download.append({k: row[k] for k in ('artist', 'track', 'album')})
     conn.commit()
     conn.close()
+    log(f'{new} of {len(scrobbles)} listens were new')
     return tracks_to_download
 
 # Shared with library_cleanup (playlist repair) and the tests.
@@ -953,8 +987,8 @@ def main():
     checker.load()
     last_check = get_last_check_time()
     log(f"Last check: {datetime.fromtimestamp(last_check).strftime('%Y-%m-%d %H:%M:%S')}")
-    log('Fetching listens from Koito (Navidrome scrobbles every play there)...')
-    scrobbles = fetch_recent_scrobbles(last_check)
+    log('Fetching listens from Koito ...')
+    scrobbles = fetch_recent_scrobbles(listens_since(last_check))
     fetch_failed = scrobbles is None
     if fetch_failed:
         # Until 2026-12-24 a failed fetch returned [] and the cursor still moved on, so plays were silently never
@@ -966,7 +1000,7 @@ def main():
                    'catch up once reading works again). See ~/projects/auto-library/logs/monitor.log.',
                    'warning', 'high')
             _set_state('last_fetch_alert', int(time.time()))
-    log(f'Found {len(scrobbles)} scrobbles since last check')
+    log(f'Read {len(scrobbles)} listens from Koito (overlaps earlier checks)')
     current_time = int(time.time())
     
     downloads = 0
